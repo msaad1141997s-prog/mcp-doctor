@@ -7,6 +7,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -50,33 +51,45 @@ def find_default_configs() -> list[Path]:
     return [p for p in candidates if p.is_file()]
 
 
+def _is_pinned_npm(arg: str) -> bool:
+    if arg.startswith("@"):
+        return "/" in arg and "@" in arg.split("/", 1)[1]
+    return "@" in arg
+
+
 def _scan_supply_chain(server_name: str, command: str, args: list[Any], issues: list[Issue]) -> None:
     cmd_base = Path(command).name.lower()
     str_args = [str(a) for a in args]
     if cmd_base in ("npx", "npx.cmd") and "-y" in str_args:
-        issues.append(
-            Issue(
-                level="WARN",
-                server=server_name,
-                message="Unpinned 'npx -y' runner detected; consider pinning a package version.",
+        pkg_args = [a for a in str_args if not a.startswith("-")]
+        if not pkg_args or not any(_is_pinned_npm(p) for p in pkg_args):
+            issues.append(
+                Issue(
+                    level="WARN",
+                    server=server_name,
+                    message="Unpinned 'npx -y' runner detected; consider pinning a package version.",
+                )
             )
-        )
     elif cmd_base in ("uvx", "uvx.exe"):
-        issues.append(
-            Issue(
-                level="WARN",
-                server=server_name,
-                message="Unpinned 'uvx' runner detected; consider pinning a package version.",
+        if not any("==" in a or ("@" in a and not a.startswith("-")) for a in str_args):
+            issues.append(
+                Issue(
+                    level="WARN",
+                    server=server_name,
+                    message="Unpinned 'uvx' runner detected; consider pinning a package version.",
+                )
             )
-        )
-    elif cmd_base in ("docker", "docker.exe") and any(a.endswith(":latest") for a in str_args):
-        issues.append(
-            Issue(
-                level="WARN",
-                server=server_name,
-                message="Docker image uses ':latest' tag; pin an explicit version or digest.",
-            )
-        )
+    elif cmd_base in ("docker", "docker.exe"):
+        for a in str_args:
+            if a.endswith(":latest") or ("/" in a and ":" not in a and "@sha256:" not in a):
+                issues.append(
+                    Issue(
+                        level="WARN",
+                        server=server_name,
+                        message="Docker image uses ':latest' or untagged reference; pin an explicit version or digest.",
+                    )
+                )
+                break
 
 
 def _scan_secrets(server_name: str, obj: Any, issues: list[Issue]) -> None:
@@ -92,7 +105,58 @@ def _scan_secrets(server_name: str, obj: Any, issues: list[Issue]) -> None:
             )
 
 
-def audit_config(config_path: Path) -> AuditResult:
+def probe_stdio_server(server_name: str, cfg: dict[str, Any], timeout: float = 4.0) -> list[Issue]:
+    """Spawn a stdio MCP server briefly and send an initialize JSON-RPC request."""
+    command = cfg.get("command")
+    if not command:
+        return []
+    args = [str(a) for a in (cfg.get("args") or [])]
+    env = {**os.environ, **{str(k): str(v) for k, v in (cfg.get("env") or {}).items()}}
+    req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "mcp-doctor", "version": "0.1.0"},
+            },
+        }
+    ) + "\n"
+    try:
+        proc = subprocess.run(
+            [command, *args],
+            input=req,
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return [Issue("WARN", server_name, f"Probe timed out after {timeout}s waiting for initialize response.")]
+    except OSError as exc:
+        return [Issue("ERROR", server_name, f"Failed to spawn server: {exc}")]
+
+    issues: list[Issue] = []
+    for line in proc.stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            msg = json.loads(stripped)
+            if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0":
+                issues.append(Issue("WARN", server_name, f"Non-MCP JSON stdout pollution detected: {stripped[:60]}"))
+                break
+        except json.JSONDecodeError:
+            issues.append(Issue("WARN", server_name, f"Non-JSON stdout pollution detected: {stripped[:60]}"))
+            break
+    if proc.returncode not in (0, None) and not proc.stdout.strip():
+        issues.append(Issue("ERROR", server_name, f"Server exited with code {proc.returncode}: {proc.stderr.strip()[:80]}"))
+    return issues
+
+
+def audit_config(config_path: Path, probe: bool = False) -> AuditResult:
     """Validate an MCP JSON configuration file and return diagnostics."""
     result = AuditResult(config_path=config_path)
     try:
@@ -141,6 +205,9 @@ def audit_config(config_path: Path) -> AuditResult:
         if url and (not isinstance(url, str) or not url.startswith(("http://", "https://"))):
             result.issues.append(Issue("ERROR", name, f"Invalid MCP server URL: {url!r}"))
 
+        if probe and command and not any(i.level == "ERROR" and i.server == name for i in result.issues):
+            result.issues.extend(probe_stdio_server(name, cfg))
+
     return result
 
 
@@ -180,6 +247,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--config", "-c", type=Path, help="Path to an MCP JSON config file.")
     parser.add_argument("--check-docs", type=Path, help="Validate MCP JSON snippets in a Markdown file.")
+    parser.add_argument("--probe", action="store_true", help="Run a live stdio initialize handshake probe.")
+    parser.add_argument("--timeout", type=float, default=4.0, help="Probe timeout in seconds (default: 4.0).")
     parser.add_argument("--format", choices=("text", "json"), default="text", help="Output format.")
     args = parser.parse_args(argv)
 
@@ -190,7 +259,7 @@ def main(argv: list[str] | None = None) -> int:
         if not targets:
             print("No MCP config files found. Pass --config <path>.", file=sys.stderr)
             return 1
-        results = [audit_config(p) for p in targets]
+        results = [audit_config(p, probe=args.probe) for p in targets]
 
     exit_code = 1 if any(r.has_errors for r in results) else 0
     if args.format == "json":

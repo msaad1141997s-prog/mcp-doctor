@@ -56,3 +56,24 @@ def test_check_docs(tmp_path: Path) -> None:
     md.write_text('```json\n{"mcpServers": {"a": {"command": "python"}\n```\n', encoding="utf-8")
     res = audit_docs(md)
     assert res.has_errors
+
+
+def test_probe_stdout_pollution(tmp_path: Path) -> None:
+    import sys
+
+    cfg = tmp_path / "mcp.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "noisy": {
+                        "command": sys.executable,
+                        "args": ["-c", "print('hello banner')"],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    res = audit_config(cfg, probe=True)
+    assert any("stdout pollution" in i.message.lower() for i in res.issues)
